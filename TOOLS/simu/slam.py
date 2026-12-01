@@ -1,10 +1,14 @@
+import time
 import cv2
 import numpy as np
 import config as P
 
 
 class SlamVisuelInertiel:
-    """Odometrie visuelle par projection sol (VIO) avec CLAHE et rejet des cibles mobiles."""
+    """VIO monoculaire 3D (Matrice Essentielle + Keyframes + Fusion IMU/Profondimetre).
+
+    Code identique simulation / Raspberry Pi 5 : aucune hypothese sur la profondeur du fond.
+    """
 
     def __init__(self, taille_carte_px=420, emprise_carte_m=60.0, inclinaison_cam_deg=18.0):
         self.taille_px = taille_carte_px
@@ -13,15 +17,20 @@ class SlamVisuelInertiel:
         self.inclinaison_cam_rad = np.radians(inclinaison_cam_deg)
 
         self.clahe = cv2.createCLAHE(clipLimit=3.5, tileGridSize=(8, 8))
+        self.noyau_dcp = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
+
+        # Etat Keyframe pour la triangulation 3D (parallaxe suffisante)
+        self.gris_kf = None
+        self.pts_kf = None
+        self.pose_kf = np.array([0.0, 0.0], dtype=float)
+        self.prof_kf = None
+        self.t_kf = None
 
         self.gris_prec = None
         self.pts_prec = None
-        self.att_prec = None
-        self.prof_prec = None
+        self.t_prec = None
 
         self.pos_est = np.array([0.0, 0.0], dtype=float)
-        self.vx_filtre = 0.0
-        self.vy_filtre = 0.0
         self.init_ok = False
 
         self.traj_est = []
@@ -30,16 +39,18 @@ class SlamVisuelInertiel:
         self.carte_exp_slam = np.zeros((taille_carte_px, taille_carte_px), dtype=np.uint8)
 
     def reset(self, pos_reelle_xy=None):
+        self.gris_kf = None
+        self.pts_kf = None
+        self.prof_kf = None
+        self.t_kf = None
         self.gris_prec = None
         self.pts_prec = None
-        self.att_prec = None
-        self.prof_prec = None
-        self.vx_filtre = 0.0
-        self.vy_filtre = 0.0
+        self.t_prec = None
         if pos_reelle_xy is not None:
             self.pos_est = np.array(pos_reelle_xy[:2], dtype=float)
         else:
             self.pos_est = np.array([0.0, 0.0], dtype=float)
+        self.pose_kf = self.pos_est.copy()
         self.traj_est.clear()
         self.traj_reelle.clear()
         self.carte_exp_reelle.fill(0)
@@ -53,40 +64,29 @@ class SlamVisuelInertiel:
             int(np.clip(v, 0, self.taille_px - 1)),
         )
 
-    @staticmethod
-    def _projeter_pixels_au_sol(pts_uv, w, h, focale_px, roll, pitch_down, yaw, altitude_fond):
-        """Projete des pixels (u, v) sur le plan du sol situe a `altitude_fond` sous la camera."""
-        if len(pts_uv) == 0:
-            return np.empty((0, 2), dtype=float), np.zeros(0, dtype=bool)
+    def _pretraiter_dcp_clahe(self, frame_bgr):
+        """Debrumage physique DCP + CLAHE + Water Mask (sans hypothese de profondeur)."""
+        img_f = frame_bgr.astype(np.float32) / 255.0
+        canal_min = np.min(img_f, axis=2)
+        dark_channel = cv2.erode(canal_min, self.noyau_dcp)
 
-        x_opt = (pts_uv[:, 0] - w * 0.5) / focale_px
-        y_opt = (pts_uv[:, 1] - h * 0.5) / focale_px
-        z_opt = np.ones_like(x_opt)
+        plat_dc = dark_channel.ravel()
+        n_top = max(1, int(plat_dc.size * 0.01))
+        idx_top = np.argpartition(plat_dc, -n_top)[-n_top:]
+        lum_eau = np.maximum(np.max(img_f.reshape(-1, 3)[idx_top], axis=0), 0.15)
 
-        rays_body = np.stack([z_opt, -x_opt, -y_opt], axis=1)
+        dc_norm = cv2.erode(np.min(img_f / lum_eau, axis=2), self.noyau_dcp)
+        transmission = np.clip(1.0 - 0.85 * dc_norm, 0.25, 1.0)
 
-        cr, sr = np.cos(roll), np.sin(roll)
-        cp, sp = np.cos(pitch_down), np.sin(pitch_down)
-        cy, sy = np.cos(yaw), np.sin(yaw)
+        debrumee = np.empty_like(img_f)
+        for c in range(3):
+            debrumee[:, :, c] = (img_f[:, :, c] - lum_eau[c]) / transmission + lum_eau[c]
+        debrumee_u8 = np.clip(debrumee * 255.0, 0, 255).astype(np.uint8)
 
-        Rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]])
-        Ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]])
-        Rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
-        R = Rz @ Ry @ Rx
-
-        rays_world = rays_body @ R.T
-
-        valides = (rays_world[:, 2] < -0.05)
-        proj_xy = np.zeros((len(pts_uv), 2), dtype=float)
-        if np.any(valides):
-            t = -altitude_fond / rays_world[valides, 2]
-            proche = (t > 0.3) & (t < 20.0)
-            idx_val = np.where(valides)[0]
-            valides[idx_val[~proche]] = False
-            proj_xy[valides, 0] = rays_world[valides, 0] * t[proche]
-            proj_xy[valides, 1] = rays_world[valides, 1] * t[proche]
-
-        return proj_xy, valides
+        gris_clahe = self.clahe.apply(cv2.cvtColor(debrumee_u8, cv2.COLOR_BGR2GRAY))
+        seuil_trans = float(np.percentile(transmission, 35))
+        masque_sol = (transmission >= max(0.32, seuil_trans)).astype(np.uint8) * 255
+        return gris_clahe, masque_sol
 
     @staticmethod
     def _masquer_boites(masque, w, h, boites):
@@ -96,171 +96,163 @@ class SlamVisuelInertiel:
             if b is None:
                 continue
             bx, by, bbw, bbh = b[:4]
-            x1 = max(0, int(bx - 22))
-            y1 = max(0, int(by - 22))
-            x2 = min(w, int(bx + bbw + 22))
-            y2 = min(h, int(by + bbh + 22))
+            x1, y1 = max(0, int(bx - 22)), max(0, int(by - 22))
+            x2, y2 = min(w, int(bx + bbw + 22)), min(h, int(by + bbh + 22))
             masque[y1:y2, x1:x2] = 0
 
-    def _detecter_points_sol(self, gris_clahe, w, h, boites_exclues):
-        """Detecte des coins repartis en grille sur le sol en excluant les poissons."""
+    def _detecter_amers(self, gris_clahe, masque_sol, w, h, boites_exclues):
         masque = np.zeros_like(gris_clahe)
-        y_debut = int(h * 0.38)
+        y_debut = int(h * 0.30)
         masque[y_debut:h - 10, 10:w - 10] = 255
-
+        masque = cv2.bitwise_and(masque, masque_sol)
         self._masquer_boites(masque, w, h, boites_exclues)
 
         tous_pts = []
         nb_cols, nb_rows = 5, 3
         pas_x = (w - 20) // nb_cols
         pas_y = (h - 10 - y_debut) // nb_rows
-
         for r in range(nb_rows):
             for c in range(nb_cols):
-                x0 = 10 + c * pas_x
-                y0 = y_debut + r * pas_y
-                masque_cellule = np.zeros_like(masque)
-                masque_cellule[y0:y0 + pas_y, x0:x0 + pas_x] = masque[y0:y0 + pas_y, x0:x0 + pas_x]
-
-                pts_cell = cv2.goodFeaturesToTrack(
-                    gris_clahe, maxCorners=8, qualityLevel=0.008, minDistance=14, mask=masque_cellule
+                x0, y0 = 10 + c * pas_x, y_debut + r * pas_y
+                cell = np.zeros_like(masque)
+                cell[y0:y0 + pas_y, x0:x0 + pas_x] = masque[y0:y0 + pas_y, x0:x0 + pas_x]
+                pts = cv2.goodFeaturesToTrack(
+                    gris_clahe, maxCorners=8, qualityLevel=0.008, minDistance=14, mask=cell
                 )
-                if pts_cell is not None:
-                    tous_pts.append(pts_cell)
+                if pts is not None:
+                    tous_pts.append(pts)
+        return np.vstack(tous_pts) if tous_pts else None
 
-        if not tous_pts:
-            return None
-        return np.vstack(tous_pts)
+    def _init_keyframe(self, gris, masque_sol, w, h, prof, t_now, boites_exclues):
+        pts = self._detecter_amers(gris, masque_sol, w, h, boites_exclues)
+        self.gris_kf = gris
+        self.pts_kf = pts
+        self.pose_kf = self.pos_est.copy()
+        self.prof_kf = prof
+        self.t_kf = t_now
+        self.gris_prec = gris
+        self.pts_prec = pts
+        self.t_prec = t_now
 
     @staticmethod
-    def _dessiner_reperes_hud(frame, pts_anc, pts_nouv):
-        """Affiche des viseurs carres cyan uniquement sur les points fixes du sol."""
-        for (u1, v1), (u2, v2) in zip(pts_anc, pts_nouv):
+    def _dessiner_reperes(frame, pts_kf_ok, pts_cur_ok):
+        for (u1, v1), (u2, v2) in zip(pts_kf_ok, pts_cur_ok):
             iu1, iv1 = int(u1), int(v1)
             iu2, iv2 = int(u2), int(v2)
             cv2.rectangle(frame, (iu2 - 4, iv2 - 4), (iu2 + 4, iv2 + 4), (255, 220, 0), 1)
             cv2.circle(frame, (iu2, iv2), 1, (255, 255, 255), -1)
-            if np.hypot(iu2 - iu1, iv2 - iv1) >= 1.0:
+            if np.hypot(iu2 - iu1, iv2 - iv1) >= 1.5:
                 cv2.line(frame, (iu1, iv1), (iu2, iv2), (255, 180, 0), 1)
 
     def maj(self, frame_bgr, etat_capteurs, pos_reelle_xyz, frame_visu=None, boites_exclues=None):
-        """Met a jour l'odometrie sol avec CLAHE et filtrage rigide anti-poissons."""
+        """Estime la pose 3D relative depuis la derniere Keyframe + echelle IMU/Profondimetre."""
         h, w = frame_bgr.shape[:2]
         fov_rad = np.radians(P.CAM_FOV_DEG)
         focale_px = (w * 0.5) / np.tan(fov_rad * 0.5)
+        K = np.array([[focale_px, 0.0, w * 0.5], [0.0, focale_px, h * 0.5], [0.0, 0.0, 1.0]])
 
+        t_now = time.perf_counter()
         if not self.init_ok:
             self.pos_est = np.array(pos_reelle_xyz[:2], dtype=float)
             self.init_ok = True
 
-        gris_brut = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-        gris = self.clahe.apply(gris_brut)
+        gris, masque_sol = self._pretraiter_dcp_clahe(frame_bgr)
         frame_out = frame_visu if frame_visu is not None else frame_bgr.copy()
 
-        roll = etat_capteurs.get("roll", 0.0)
-        pitch_down = -etat_capteurs.get("pitch", 0.0) + self.inclinaison_cam_rad
         yaw = etat_capteurs["yaw"]
         prof = etat_capteurs["profondeur"]
-        altitude_fond = float(np.clip(P.PROFONDEUR_BASSIN_M - prof, 0.6, 5.8))
+        vx_imu = etat_capteurs.get("vx", 0.0)
 
-        nb_amers = 0
-        if (
-            self.gris_prec is not None
-            and self.pts_prec is not None
-            and len(self.pts_prec) >= 6
-            and self.att_prec is not None
-        ):
-            pts_nouv, statut, _ = cv2.calcOpticalFlowPyrLK(
-                self.gris_prec, gris, self.pts_prec, None, winSize=(21, 21), maxLevel=3
+        if self.gris_kf is None or self.pts_kf is None or len(self.pts_kf) < 12:
+            self._init_keyframe(gris, masque_sol, w, h, prof, t_now, boites_exclues)
+
+        nb_inliers = 0
+        if self.pts_kf is not None and len(self.pts_kf) >= 10:
+            # Suivi optique continu depuis la Keyframe de reference
+            pts_cur, statut, _ = cv2.calcOpticalFlowPyrLK(
+                self.gris_kf, gris, self.pts_kf, None, winSize=(21, 21), maxLevel=3
             )
             ok = (statut.flatten() == 1)
-            if np.sum(ok) >= 6:
-                uv_anc = self.pts_prec[ok].reshape(-1, 2)
-                uv_nouv = pts_nouv[ok].reshape(-1, 2)
 
-                # Purge tout point suivi entrant dans une boite poisson
-                garder = np.ones(len(uv_nouv), dtype=bool)
+            if np.sum(ok) >= 10:
+                uv_kf = self.pts_kf[ok].reshape(-1, 2)
+                uv_cur = pts_cur[ok].reshape(-1, 2)
+
+                # Exclut les points qui croisent un poisson ou l'eau vide
+                garder = np.ones(len(uv_cur), dtype=bool)
+                for i, (u_p, v_p) in enumerate(uv_cur):
+                    iu, iv = int(np.clip(u_p, 0, w - 1)), int(np.clip(v_p, 0, h - 1))
+                    if masque_sol[iv, iu] == 0:
+                        garder[i] = False
                 if boites_exclues:
                     for b in boites_exclues:
                         if b is None:
                             continue
                         bx, by, bbw, bbh = b[:4]
-                        dans_boite = (
-                            (uv_nouv[:, 0] >= bx - 22) & (uv_nouv[:, 0] <= bx + bbw + 22)
-                            & (uv_nouv[:, 1] >= by - 22) & (uv_nouv[:, 1] <= by + bbh + 22)
+                        garder &= ~(
+                            (uv_cur[:, 0] >= bx - 22) & (uv_cur[:, 0] <= bx + bbw + 22)
+                            & (uv_cur[:, 1] >= by - 22) & (uv_cur[:, 1] <= by + bbh + 22)
                         )
-                        garder &= ~dans_boite
 
-                uv_anc = uv_anc[garder]
-                uv_nouv = uv_nouv[garder]
+                uv_kf = uv_kf[garder]
+                uv_cur = uv_cur[garder]
 
-                if len(uv_nouv) >= 6:
-                    r_p, p_p, y_p = self.att_prec
-                    sol_anc, val_anc = self._projeter_pixels_au_sol(
-                        uv_anc, w, h, focale_px, r_p, p_p, y_p, self.prof_prec
-                    )
-                    sol_nouv, val_nouv = self._projeter_pixels_au_sol(
-                        uv_nouv, w, h, focale_px, roll, pitch_down, yaw, altitude_fond
-                    )
+                if len(uv_cur) >= 8:
+                    parallaxe_px = float(np.median(np.linalg.norm(uv_cur - uv_kf, axis=1)))
+                    dt_kf = max(1e-3, t_now - self.t_kf)
 
-                    val = val_anc & val_nouv
-                    if np.sum(val) >= 5:
-                        dpos = sol_anc[val] - sol_nouv[val]
-                        dx_med = float(np.median(dpos[:, 0]))
-                        dy_med = float(np.median(dpos[:, 1]))
-
-                        # Consensus rigide serre pour rejeter les poissons non detectes par YOLO
-                        residus = np.hypot(dpos[:, 0] - dx_med, dpos[:, 1] - dy_med)
-                        inliers = residus < 0.15
-
-                        if np.sum(inliers) >= 5:
-                            dx_monde = float(np.mean(dpos[inliers, 0]))
-                            dy_monde = float(np.mean(dpos[inliers, 1]))
-
-                            if np.hypot(dx_monde, dy_monde) < 0.25:
-                                self.vx_filtre = 0.65 * self.vx_filtre + 0.35 * dx_monde
-                                self.vy_filtre = 0.65 * self.vy_filtre + 0.35 * dy_monde
-                                self.pos_est[0] += self.vx_filtre
-                                self.pos_est[1] += self.vy_filtre
-                                nb_amers = int(np.sum(inliers))
-
-                                self._dessiner_reperes_hud(
-                                    frame_out, uv_anc[val][inliers], uv_nouv[val][inliers]
-                                )
-
-                                uv_anc = uv_anc[val][inliers]
-                                uv_nouv = uv_nouv[val][inliers]
-
-                dans_cadre = (
-                    (uv_nouv[:, 0] > 10) & (uv_nouv[:, 0] < w - 10)
-                    & (uv_nouv[:, 1] > int(h * 0.38)) & (uv_nouv[:, 1] < h - 10)
-                )
-                pts_restants = uv_nouv[dans_cadre].reshape(-1, 1, 2)
-                if len(pts_restants) < 55:
-                    nouveaux = self._detecter_points_sol(gris, w, h, boites_exclues)
-                    if nouveaux is not None:
-                        pts_restants = (
-                            np.vstack([pts_restants, nouveaux]) if len(pts_restants) > 0 else nouveaux
+                    # Geometrie epipolaire 3D (aucune hypothese de sol plat)
+                    if parallaxe_px >= 6.0:
+                        E, mask_e = cv2.findEssentialMat(
+                            uv_kf, uv_cur, K, method=cv2.RANSAC, prob=0.999, threshold=1.5
                         )
-                self.pts_prec = pts_restants[:110] if len(pts_restants) > 0 else None
+                        if E is not None and E.shape == (3, 3):
+                            _, R_rel, t_vec, mask_pose = cv2.recoverPose(
+                                E, uv_kf, uv_cur, K, mask=mask_e
+                            )
+                            inliers = (mask_pose.flatten() > 0)
+                            nb_inliers = int(np.sum(inliers))
+
+                            if nb_inliers >= 6:
+                                # Conversion repere camera (X_d, Y_b, Z_av) -> robot (X_av, Y_g, Z_h)
+                                dir_avant = float(t_vec[2, 0])
+                                dir_gauche = -float(t_vec[0, 0])
+                                dir_haut = -float(t_vec[1, 0])
+
+                                # Echelle metrique : profondimetre si plongee/remontee, sinon vitesse IMU
+                                dz_prof = -(prof - self.prof_kf)
+                                if abs(dz_prof) > 0.12 and abs(dir_haut) > 0.25:
+                                    echelle_m = abs(dz_prof / dir_haut)
+                                else:
+                                    echelle_m = abs(vx_imu) * dt_kf
+
+                                echelle_m = float(np.clip(echelle_m, 0.0, 2.5))
+                                dx_robot = dir_avant * echelle_m
+                                dy_robot = dir_gauche * echelle_m
+
+                                c, s = np.cos(yaw), np.sin(yaw)
+                                self.pos_est[0] = self.pose_kf[0] + (c * dx_robot - s * dy_robot)
+                                self.pos_est[1] = self.pose_kf[1] + (s * dx_robot + c * dy_robot)
+
+                                self._dessiner_reperes(frame_out, uv_kf[inliers], uv_cur[inliers])
+
+                    # Nouvelle Keyframe des que la parallaxe devient trop grande ou que les points sortent
+                    if parallaxe_px >= 32.0 or len(uv_cur) < 18 or dt_kf > 1.2:
+                        self._init_keyframe(gris, masque_sol, w, h, prof, t_now, boites_exclues)
             else:
-                self.pts_prec = self._detecter_points_sol(gris, w, h, boites_exclues)
+                self._init_keyframe(gris, masque_sol, w, h, prof, t_now, boites_exclues)
         else:
-            self.pts_prec = self._detecter_points_sol(gris, w, h, boites_exclues)
+            self._init_keyframe(gris, masque_sol, w, h, prof, t_now, boites_exclues)
 
         cv2.putText(
             frame_out,
-            f"SLAM SOL: {nb_amers} pts",
-            (w - 155, 25),
+            f"VIO 3D: {nb_inliers} inliers",
+            (w - 175, 25),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.50,
+            0.48,
             (255, 220, 0),
             1,
         )
-
-        self.gris_prec = gris
-        self.att_prec = (roll, pitch_down, yaw)
-        self.prof_prec = altitude_fond
 
         self.traj_est.append(self.pos_est.copy())
         self.traj_reelle.append(np.array(pos_reelle_xyz[:2], dtype=float))
@@ -268,11 +260,10 @@ class SlamVisuelInertiel:
             self.traj_est.pop(0)
             self.traj_reelle.pop(0)
 
-        rayon_cone = max(8, int(altitude_fond * 1.4 * self.echelle_px_m))
         px_reel = self._monde_vers_px(pos_reelle_xyz[0], pos_reelle_xyz[1])
         px_est = self._monde_vers_px(self.pos_est[0], self.pos_est[1])
-        cv2.circle(self.carte_exp_reelle, px_reel, rayon_cone, 90, -1)
-        cv2.circle(self.carte_exp_slam, px_est, rayon_cone, 90, -1)
+        cv2.circle(self.carte_exp_reelle, px_reel, 16, 90, -1)
+        cv2.circle(self.carte_exp_slam, px_est, 16, 90, -1)
 
         erreur_m = float(np.linalg.norm(self.pos_est - np.array(pos_reelle_xyz[:2])))
         carte_reelle = self._dessiner_une_carte(
@@ -290,7 +281,7 @@ class SlamVisuelInertiel:
             yaw,
             self.carte_exp_slam,
             couleur=(255, 210, 0),
-            titre=f"POSITION SLAM | Pts={nb_amers} | Derive={erreur_m:.2f}m",
+            titre=f"VIO 3D | Inliers={nb_inliers} | Derive={erreur_m:.2f}m",
             sous_titre=f"Estimee X={self.pos_est[0]:+.1f}m Y={self.pos_est[1]:+.1f}m",
         )
         return self.pos_est.copy(), carte_reelle, carte_slam, frame_out
