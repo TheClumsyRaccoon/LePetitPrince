@@ -38,6 +38,10 @@ class Modele6DDL:
         self.ballast_ml = P.BALLAST_NEUTRE_ML
         self.courant_marin = np.zeros(3, dtype=float)
 
+        # Biais lent (marche aleatoire) de l'IMU et du magnetometre
+        self.biais_yaw = 0.0
+        self.biais_vx = 0.0
+
     def _matrice_rotation(self):
         roll, pitch, yaw = self.att
         # Convention : pitch > 0 = nez vers le haut (monte) et pitch < 0 = nez vers le bas (plonge)
@@ -136,13 +140,25 @@ class Modele6DDL:
     def profondeur(self):
         return -self.pos[2]
 
-    def lire_capteurs_bruites(self):
+    def lire_capteurs_bruites(self, dt=0.01):
+        """Simule les mesures IMU et profondimetre (bruit blanc + biais progressif)."""
+        racine_dt = np.sqrt(max(1e-4, float(dt)))
+        self.biais_yaw = float(np.clip(
+            self.biais_yaw + np.random.normal(0.0, 0.15 * P.BRUIT_YAW_RAD * racine_dt),
+            -np.radians(4.0), np.radians(4.0)
+        ))
+        self.biais_vx = float(np.clip(
+            self.biais_vx + np.random.normal(0.0, 0.25 * P.BRUIT_VITESSE_MS * racine_dt),
+            -0.06, 0.06
+        ))
+
         roll, pitch, yaw = self.att
+        yaw_bruite = (yaw + self.biais_yaw + np.random.normal(0.0, P.BRUIT_YAW_RAD) + np.pi) % (2.0 * np.pi) - np.pi
         return {
-            "roll": roll + np.random.normal(0, P.BRUIT_ROLL_PITCH_RAD),
-            "pitch": pitch + np.random.normal(0, P.BRUIT_ROLL_PITCH_RAD),
-            "yaw": yaw + np.random.normal(0, P.BRUIT_YAW_RAD),
-            "profondeur": self.profondeur + np.random.normal(0, P.BRUIT_PROFONDEUR_M),
-            "vx": self.vel_body[0] + np.random.normal(0, P.BRUIT_VITESSE_MS),
-            "omega": self.omega + np.random.normal(0, P.BRUIT_GYRO_RADS),
+            "roll": float(roll + np.random.normal(0.0, P.BRUIT_ROLL_PITCH_RAD)),
+            "pitch": float(pitch + np.random.normal(0.0, P.BRUIT_ROLL_PITCH_RAD)),
+            "yaw": float(yaw_bruite),
+            "profondeur": float(max(0.0, self.profondeur + np.random.normal(0.0, P.BRUIT_PROFONDEUR_M))),
+            "vx": float(self.vel_body[0] + self.biais_vx + np.random.normal(0.0, P.BRUIT_VITESSE_MS)),
+            "omega": self.omega + np.random.normal(0.0, P.BRUIT_GYRO_RADS, size=3),
         }

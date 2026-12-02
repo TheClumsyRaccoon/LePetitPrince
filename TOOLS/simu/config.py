@@ -30,6 +30,7 @@ BRUIT_YAW_RAD = 0.015               # QMC6309
 BRUIT_PROFONDEUR_M = 0.01           # MS5837
 BRUIT_VITESSE_MS = 0.02             #SLAM
 BRUIT_GYRO_RADS = 0.01              # ICM-45686
+CAPTEURS_BRUITES = True             # flag pour choisiir le bruit
 
 # Regulateurs PID (Kp, Ki, Kd, sortie_min, sortie_max)
 PID_VITESSE = (0.35, 0.08, 0.01, -0.80, 0.80)
@@ -59,4 +60,4 @@ VISION_RATIO_AIRE_PROCHE = 0.06  # ~6% de l'image (~18 000 px en 640x480)
 DT_PHYSIQUE_S = 0.005               # Pas de calcul (200 Hz)
 PROFONDEUR_BASSIN_M = 6.0
 COURANT_MARIN_TEST = (0.0, 0.22, 0.0)
-TURBIDITE = 0.2
+TURBIDITE = 0.5

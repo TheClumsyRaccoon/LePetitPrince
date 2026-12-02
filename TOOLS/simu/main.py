@@ -30,9 +30,9 @@ class Simulation:
         self.accum_vision = 0.0
         self.n_pas = 0
         self.humidite_sim = 45.0
-        self.capteurs_bruites = bool(getattr(P, "CAPTEURS_BRUITES", False))
+        self.capteurs_bruites = bool(getattr(P, "CAPTEURS_BRUITES", True))
 
-        self.capteurs_prec = self.lire_capteurs()
+        self.capteurs_prec = self.lire_capteurs(self.dt_ctrl)
         self.pos_prec = self.sim.pos.copy()
 
         self._init_commandes()
@@ -49,6 +49,7 @@ class Simulation:
     def _configurer_raccourcis(self):
         self.scene.accept("m", self.basculer_mode_vision)
         self.scene.accept("f", self.basculer_fuite)
+        self.scene.accept("b", self.basculer_bruit_capteurs)
         self.scene.accept("r", self.reinitialiser)
 
     def basculer_mode_vision(self):
@@ -60,6 +61,11 @@ class Simulation:
         self.humidite_sim = 85.0 if self.humidite_sim < 70.0 else 45.0
         print(f"[SIMU] Humidite interne simulee : {self.humidite_sim:.0f} %HR")
 
+    def basculer_bruit_capteurs(self):
+        self.capteurs_bruites = not self.capteurs_bruites
+        etat_str = "ACTIF (IMU + MS5837 bruites)" if self.capteurs_bruites else "DESACTIVE (verite terrain)"
+        print(f"[SIMU] Bruit capteurs : {etat_str}")
+
     def reinitialiser(self):
         self.sim.reset()
         self.ctrl.reset()
@@ -68,14 +74,14 @@ class Simulation:
         self.accum_vision = 0.0
         self.n_pas = 0
         self.humidite_sim = 45.0
-        self.capteurs_prec = self.lire_capteurs()
+        self.capteurs_prec = self.lire_capteurs(self.dt_ctrl)
         self.pos_prec = self.sim.pos.copy()
         self._init_commandes()
         print("[SIMU] Simulation, consignes et actionneurs reinitialises.")
 
-    def lire_capteurs(self):
+    def lire_capteurs(self, dt=0.01):
         if self.capteurs_bruites:
-            cap = self.sim.lire_capteurs_bruites()
+            cap = self.sim.lire_capteurs_bruites(dt=dt)
             cap["humidite"] = self.humidite_sim
             return cap
         return {
@@ -89,9 +95,10 @@ class Simulation:
 
     def _incruster_data(self, frame):
         mode_txt = "AUTO (VISION)" if self.ctrl.mode_vision else "MANUEL (FIXE)"
+        bruit_txt = "IMU:BRUIT" if self.capteurs_bruites else "IMU:IDEAL"
         cv2.putText(
             frame,
-            f"{mode_txt} | Prof: {self.sim.profondeur:.2f}m (cible {self.ctrl.profondeur_cible:.2f}m)",
+            f"{mode_txt} [{bruit_txt}] | Prof: {self.sim.profondeur:.2f}m (cible {self.ctrl.profondeur_cible:.2f}m)",
             (10, P.CAM_HAUTEUR - 35),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.5,
@@ -121,7 +128,7 @@ class Simulation:
                     self.elev_g,
                     self.elev_d,
                     self.ballast_cible,
-                ) = self.ctrl.calculer_commandes(self.lire_capteurs(), self.dt_ctrl)
+                ) = self.ctrl.calculer_commandes(self.lire_capteurs(self.dt_ctrl), self.dt_ctrl)
 
             self.sim.step(
                 self.cmd_g, self.cmd_d, self.elev_g, self.elev_d, self.ballast_cible, self.dt_phys
@@ -158,7 +165,7 @@ class Simulation:
                 cv2.imshow("Position SLAM - Le Petit Prince", carte_slam)
 
         # 3. Snapshot de l'etat courant et rendu 3D Panda3D pour le prochain tour
-        self.capteurs_prec = self.lire_capteurs()
+        self.capteurs_prec = self.lire_capteurs(dt)
         self.pos_prec = self.sim.pos.copy()
         self.scene.maj(self.sim, dt)
 
@@ -175,6 +182,7 @@ class Simulation:
         print("  Souris (clic gauche + glisser / molette) : camera orbitale / zoom")
         print("  [V] : basculer vue externe / vue nez embarquee")
         print("  [M] : basculer mode Vision Autonome / Consigne Fixe")
+        print("  [B] : activer/desactiver le bruit capteurs (IMU + MS5837)")
         print("  [F] : simuler une fuite d'eau (>70% HR)")
         print("  [R] : reinitialiser la simulation")
         print("  [Q] (fenetre OpenCV) : quitter")
