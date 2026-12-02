@@ -1,4 +1,3 @@
-import time
 import cv2
 import numpy as np
 import config as P
@@ -10,25 +9,27 @@ class SlamVisuelInertiel:
     Code identique simulation / Raspberry Pi 5 : aucune hypothese sur la profondeur du fond.
     """
 
-    def __init__(self, taille_carte_px=420, emprise_carte_m=60.0, inclinaison_cam_deg=18.0):
+    def __init__(self, taille_carte_px=450, emprise_carte_m=60.0, inclinaison_cam_deg=18.0):
         self.taille_px = taille_carte_px
         self.emprise_m = emprise_carte_m
         self.echelle_px_m = taille_carte_px / emprise_carte_m
         self.inclinaison_cam_rad = np.radians(inclinaison_cam_deg)
 
-        self.clahe = cv2.createCLAHE(clipLimit=3.5, tileGridSize=(8, 8))
+        # Contraste modere pour preserver les micro-textures du sable et des rochers
+        self.clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
         self.noyau_dcp = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
 
         # Etat Keyframe pour la triangulation 3D (parallaxe suffisante)
         self.gris_kf = None
         self.pts_kf = None
         self.pose_kf = np.array([0.0, 0.0], dtype=float)
+        self.yaw_kf = 0.0
         self.prof_kf = None
-        self.t_kf = None
+        self.dt_kf = 0.0
+        self.derniers_inliers = 0
 
         self.gris_prec = None
         self.pts_prec = None
-        self.t_prec = None
 
         self.pos_est = np.array([0.0, 0.0], dtype=float)
         self.init_ok = False
@@ -42,10 +43,11 @@ class SlamVisuelInertiel:
         self.gris_kf = None
         self.pts_kf = None
         self.prof_kf = None
-        self.t_kf = None
+        self.dt_kf = 0.0
+        self.yaw_kf = 0.0
+        self.derniers_inliers = 0
         self.gris_prec = None
         self.pts_prec = None
-        self.t_prec = None
         if pos_reelle_xy is not None:
             self.pos_est = np.array(pos_reelle_xy[:2], dtype=float)
         else:
@@ -65,7 +67,7 @@ class SlamVisuelInertiel:
         )
 
     def _pretraiter_dcp_clahe(self, frame_bgr):
-        """Debrumage physique DCP + CLAHE + Water Mask (sans hypothese de profondeur)."""
+        """Debrumage physique DCP + CLAHE + Water Mask assoupli pour garder le fond marin."""
         img_f = frame_bgr.astype(np.float32) / 255.0
         canal_min = np.min(img_f, axis=2)
         dark_channel = cv2.erode(canal_min, self.noyau_dcp)
@@ -84,8 +86,10 @@ class SlamVisuelInertiel:
         debrumee_u8 = np.clip(debrumee * 255.0, 0, 255).astype(np.uint8)
 
         gris_clahe = self.clahe.apply(cv2.cvtColor(debrumee_u8, cv2.COLOR_BGR2GRAY))
-        seuil_trans = float(np.percentile(transmission, 35))
-        masque_sol = (transmission >= max(0.32, seuil_trans)).astype(np.uint8) * 255
+
+        # Seuil souple (percentile 15) : elimine seulement l'eau vide lointaine sans couper le fond
+        seuil_trans = float(np.percentile(transmission, 15))
+        masque_sol = (transmission >= max(0.26, seuil_trans)).astype(np.uint8) * 255
         return gris_clahe, masque_sol
 
     @staticmethod
@@ -123,16 +127,16 @@ class SlamVisuelInertiel:
                     tous_pts.append(pts)
         return np.vstack(tous_pts) if tous_pts else None
 
-    def _init_keyframe(self, gris, masque_sol, w, h, prof, t_now, boites_exclues):
+    def _init_keyframe(self, gris, masque_sol, w, h, prof, yaw, boites_exclues):
         pts = self._detecter_amers(gris, masque_sol, w, h, boites_exclues)
         self.gris_kf = gris
         self.pts_kf = pts
         self.pose_kf = self.pos_est.copy()
+        self.yaw_kf = yaw
         self.prof_kf = prof
-        self.t_kf = t_now
+        self.dt_kf = 0.0
         self.gris_prec = gris
         self.pts_prec = pts
-        self.t_prec = t_now
 
     @staticmethod
     def _dessiner_reperes(frame, pts_kf_ok, pts_cur_ok):
@@ -144,14 +148,13 @@ class SlamVisuelInertiel:
             if np.hypot(iu2 - iu1, iv2 - iv1) >= 1.5:
                 cv2.line(frame, (iu1, iv1), (iu2, iv2), (255, 180, 0), 1)
 
-    def maj(self, frame_bgr, etat_capteurs, pos_reelle_xyz, frame_visu=None, boites_exclues=None):
-        """Estime la pose 3D relative depuis la derniere Keyframe + echelle IMU/Profondimetre."""
+    def maj(self, frame_bgr, etat_capteurs, pos_reelle_xyz, frame_visu=None, boites_exclues=None, dt=0.04):
+        """Estime la pose 3D relative depuis la derniere Keyframe + fusion IMU/Profondimetre."""
         h, w = frame_bgr.shape[:2]
         fov_rad = np.radians(P.CAM_FOV_DEG)
         focale_px = (w * 0.5) / np.tan(fov_rad * 0.5)
         K = np.array([[focale_px, 0.0, w * 0.5], [0.0, focale_px, h * 0.5], [0.0, 0.0, 1.0]])
 
-        t_now = time.perf_counter()
         if not self.init_ok:
             self.pos_est = np.array(pos_reelle_xyz[:2], dtype=float)
             self.init_ok = True
@@ -162,13 +165,18 @@ class SlamVisuelInertiel:
         yaw = etat_capteurs["yaw"]
         prof = etat_capteurs["profondeur"]
         vx_imu = etat_capteurs.get("vx", 0.0)
+        dt_pas = max(1e-3, float(dt))
+        self.dt_kf += dt_pas
+
+        # 1) Propagation inertielle continue en temps simule
+        self.pos_est[0] += np.cos(yaw) * vx_imu * dt_pas
+        self.pos_est[1] += np.sin(yaw) * vx_imu * dt_pas
 
         if self.gris_kf is None or self.pts_kf is None or len(self.pts_kf) < 12:
-            self._init_keyframe(gris, masque_sol, w, h, prof, t_now, boites_exclues)
+            self._init_keyframe(gris, masque_sol, w, h, prof, yaw, boites_exclues)
 
         nb_inliers = 0
         if self.pts_kf is not None and len(self.pts_kf) >= 10:
-            # Suivi optique continu depuis la Keyframe de reference
             pts_cur, statut, _ = cv2.calcOpticalFlowPyrLK(
                 self.gris_kf, gris, self.pts_kf, None, winSize=(21, 21), maxLevel=3
             )
@@ -199,10 +207,11 @@ class SlamVisuelInertiel:
 
                 if len(uv_cur) >= 8:
                     parallaxe_px = float(np.median(np.linalg.norm(uv_cur - uv_kf, axis=1)))
-                    dt_kf = max(1e-3, t_now - self.t_kf)
+                    dyaw = abs((yaw - self.yaw_kf + np.pi) % (2.0 * np.pi) - np.pi)
+                    dist_imu = abs(vx_imu) * self.dt_kf
 
-                    # Geometrie epipolaire 3D (aucune hypothese de sol plat)
-                    if parallaxe_px >= 6.0:
+                    # 2) Correction visuelle 3D (hors rotation pure)
+                    if parallaxe_px >= 6.0 and dyaw < np.radians(18.0) and abs(vx_imu) > 0.03:
                         E, mask_e = cv2.findEssentialMat(
                             uv_kf, uv_cur, K, method=cv2.RANSAC, prob=0.999, threshold=1.5
                         )
@@ -213,40 +222,58 @@ class SlamVisuelInertiel:
                             inliers = (mask_pose.flatten() > 0)
                             nb_inliers = int(np.sum(inliers))
 
-                            if nb_inliers >= 6:
-                                # Conversion repere camera (X_d, Y_b, Z_av) -> robot (X_av, Y_g, Z_h)
-                                dir_avant = float(t_vec[2, 0])
-                                dir_gauche = -float(t_vec[0, 0])
-                                dir_haut = -float(t_vec[1, 0])
+                            if nb_inliers >= 8:
+                                tx_cam = float(t_vec[0, 0])
+                                ty_cam = float(t_vec[1, 0])
+                                tz_cam = float(t_vec[2, 0])
 
-                                # Echelle metrique : profondimetre si plongee/remontee, sinon vitesse IMU
+                                # Compensation de l'inclinaison camera vers le bas (18 deg)
+                                ca = np.cos(self.inclinaison_cam_rad)
+                                sa = np.sin(self.inclinaison_cam_rad)
+                                dir_avant = tz_cam * ca + ty_cam * sa
+                                dir_gauche = -tx_cam
+                                dir_haut = -ty_cam * ca + tz_cam * sa
+
+                                # Aligne le signe du vecteur camera sur le sens de propulsion IMU
+                                if (vx_imu >= 0.0 and dir_avant < 0.0) or (vx_imu < 0.0 and dir_avant > 0.0):
+                                    dir_avant = -dir_avant
+                                    dir_gauche = -dir_gauche
+                                    dir_haut = -dir_haut
+
                                 dz_prof = -(prof - self.prof_kf)
-                                if abs(dz_prof) > 0.12 and abs(dir_haut) > 0.25:
+                                if abs(dz_prof) > 0.25 and abs(dir_haut) > 0.65:
                                     echelle_m = abs(dz_prof / dir_haut)
                                 else:
-                                    echelle_m = abs(vx_imu) * dt_kf
+                                    echelle_m = dist_imu
 
-                                echelle_m = float(np.clip(echelle_m, 0.0, 2.5))
+                                echelle_m = float(np.clip(echelle_m, 0.0, max(0.05, dist_imu * 1.4)))
                                 dx_robot = dir_avant * echelle_m
                                 dy_robot = dir_gauche * echelle_m
 
-                                c, s = np.cos(yaw), np.sin(yaw)
-                                self.pos_est[0] = self.pose_kf[0] + (c * dx_robot - s * dy_robot)
-                                self.pos_est[1] = self.pose_kf[1] + (s * dx_robot + c * dy_robot)
+                                yaw_moy = self.yaw_kf + 0.5 * ((yaw - self.yaw_kf + np.pi) % (2.0 * np.pi) - np.pi)
+                                c, s = np.cos(yaw_moy), np.sin(yaw_moy)
+                                pos_vio_x = self.pose_kf[0] + (c * dx_robot - s * dy_robot)
+                                pos_vio_y = self.pose_kf[1] + (s * dx_robot + c * dy_robot)
+
+                                # Fusion VIO 3D + odometrie inertielle
+                                self.pos_est[0] = 0.75 * pos_vio_x + 0.25 * self.pos_est[0]
+                                self.pos_est[1] = 0.75 * pos_vio_y + 0.25 * self.pos_est[1]
+                                self.derniers_inliers = nb_inliers
 
                                 self._dessiner_reperes(frame_out, uv_kf[inliers], uv_cur[inliers])
 
-                    # Nouvelle Keyframe des que la parallaxe devient trop grande ou que les points sortent
-                    if parallaxe_px >= 32.0 or len(uv_cur) < 18 or dt_kf > 1.2:
-                        self._init_keyframe(gris, masque_sol, w, h, prof, t_now, boites_exclues)
+                    # Nouvelle Keyframe des que la parallaxe, la rotation ou le temps depasse le seuil
+                    if parallaxe_px >= 32.0 or len(uv_cur) < 18 or self.dt_kf > 1.2 or dyaw >= np.radians(18.0):
+                        self._init_keyframe(gris, masque_sol, w, h, prof, yaw, boites_exclues)
             else:
-                self._init_keyframe(gris, masque_sol, w, h, prof, t_now, boites_exclues)
+                self._init_keyframe(gris, masque_sol, w, h, prof, yaw, boites_exclues)
         else:
-            self._init_keyframe(gris, masque_sol, w, h, prof, t_now, boites_exclues)
+            self._init_keyframe(gris, masque_sol, w, h, prof, yaw, boites_exclues)
 
+        inliers_aff = nb_inliers if nb_inliers > 0 else self.derniers_inliers
         cv2.putText(
             frame_out,
-            f"VIO 3D: {nb_inliers} inliers",
+            f"VIO 3D: {inliers_aff} inliers",
             (w - 175, 25),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.48,
@@ -281,7 +308,7 @@ class SlamVisuelInertiel:
             yaw,
             self.carte_exp_slam,
             couleur=(255, 210, 0),
-            titre=f"VIO 3D | Inliers={nb_inliers} | Derive={erreur_m:.2f}m",
+            titre=f"VIO 3D | Inliers={inliers_aff} | Derive={erreur_m:.2f}m",
             sous_titre=f"Estimee X={self.pos_est[0]:+.1f}m Y={self.pos_est[1]:+.1f}m",
         )
         return self.pos_est.copy(), carte_reelle, carte_slam, frame_out

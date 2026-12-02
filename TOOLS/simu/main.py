@@ -150,6 +150,7 @@ class Simulation:
                     self.pos_prec,
                     frame_visu=self.frame_annotee,
                     boites_exclues=boites_poissons,
+                    dt=dt_vis,
                 )
                 self._incruster_data(self.frame_annotee)
                 cv2.imshow("Vision Embarquee - Le Petit Prince", self.frame_annotee)
