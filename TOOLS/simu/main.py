@@ -37,6 +37,8 @@ class Simulation:
 
         self._init_commandes()
         self._configurer_raccourcis()
+        cv2.namedWindow("Vision Embarquee - Le Petit Prince", cv2.WINDOW_NORMAL)
+        cv2.resizeWindow("Vision Embarquee - Le Petit Prince", 960, 540)
 
     def _init_commandes(self):
         self.cmd_g = 0.0
@@ -170,10 +172,21 @@ class Simulation:
         self.scene.maj(self.sim, dt)
 
         # 4. Gestion raccourci fenetre OpenCV
-        if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+        touche = cv2.waitKey(1) & 0xFF
+        if touche in (ord("q"), 27):
             cv2.destroyAllWindows()
             self.scene.userExit()
             return Task.done
+        elif touche == ord("m"):
+            self.basculer_mode_vision()
+        elif touche == ord("b"):
+            self.basculer_bruit_capteurs()
+        elif touche == ord("f"):
+            self.basculer_fuite()
+        elif touche == ord("r"):
+            self.reinitialiser()
+        elif touche == ord("v"):
+            self.scene.basculer_camera()
 
         return Task.cont
 
