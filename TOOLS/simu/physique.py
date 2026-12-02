@@ -143,6 +143,6 @@ class Modele6DDL:
             "pitch": pitch + np.random.normal(0, P.BRUIT_ROLL_PITCH_RAD),
             "yaw": yaw + np.random.normal(0, P.BRUIT_YAW_RAD),
             "profondeur": self.profondeur + np.random.normal(0, P.BRUIT_PROFONDEUR_M),
-            "vitesse_x": self.vel_body[0] + np.random.normal(0, P.BRUIT_VITESSE_MS),
-            "omega": self.omega + np.random.normal(0, P.BRUIT_GYRO_RADS)
+            "vx": self.vel_body[0] + np.random.normal(0, P.BRUIT_VITESSE_MS),
+            "omega": self.omega + np.random.normal(0, P.BRUIT_GYRO_RADS),
         }

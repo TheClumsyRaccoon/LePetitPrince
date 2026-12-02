@@ -385,6 +385,20 @@ class ControleurRaie:
         self.profondeur_cible = 1.8
         self.roll_cible = 0.0
 
+    def reset(self):
+        self.vision._reset_suivi()
+        self.vision.gris_prec = None
+        self.vision.compteur_frames = 0
+        self.pid_vitesse.reset()
+        self.pid_cap.reset()
+        self.pid_profondeur.reset()
+        self.pid_roll.reset()
+        self.mode_vision = True
+        self.vitesse_cible = 0.55
+        self.cap_cible = 0.0
+        self.profondeur_cible = 1.8
+        self.roll_cible = 0.0
+        
     def maj_consignes_vision(self, frame_bgr, etat_capteurs, dt):
         """Met a jour les consignes de cap, profondeur et vitesse depuis la camera."""
         trouvee, err_x, err_y, ratio_aire, frame_annotee = self.vision.analyser(frame_bgr)

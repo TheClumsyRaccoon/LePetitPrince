@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 import cv2
 import numpy as np
@@ -106,18 +107,16 @@ class SceneSousMarine3D(ShowBase):
     def _construire_scene(self):
         fond_z = -P.PROFONDEUR_BASSIN_M
         dossier_monde = Path(__file__).resolve().parent / "assets" / "monde"
-        chemin_glb = dossier_monde / "monde.glb"
-        chemin_tex = dossier_monde / "monde.png"
+        chemin_glb = dossier_monde / "monde1.glb"
+        chemin_tex = dossier_monde / "monde1.png"
 
         if chemin_glb.exists():
             sol = self.loader.loadModel(Filename.fromOsSpecific(str(chemin_glb)))
             sol.setTwoSided(True)
 
-            # Emprise 60 x 60 m (1.5 * 40) et relief vertical de ~2.0 m (0.091 * 22)
             sol.setScale(40.0, 40.0, 22.0)
             p_min, p_max = sol.getTightBounds()
 
-            # Centre en X/Y et cale le point le plus bas au fond du bassin (fond_z)
             sol.setPos(
                 -(p_min.x + p_max.x) * 0.5,
                 -(p_min.y + p_max.y) * 0.5,
@@ -135,7 +134,6 @@ class SceneSousMarine3D(ShowBase):
 
                 ts = TextureStage.getDefault()
                 sol.setTexGen(ts, TexGenAttrib.MWorldPosition)
-                # Ramene les coordonnees monde [-30, +30] m dans l'intervalle UV [0, 1]
                 sol.setTexOffset(ts, 0.5, 0.5)
                 sol.setTexScale(ts, 1.0 / 60.0, 1.0 / 60.0)
                 sol.setTexture(ts, tex, 1)
@@ -192,7 +190,7 @@ class SceneSousMarine3D(ShowBase):
         prop_d.reparentTo(self.robot_np)
 
     def _construire_cible(self):
-        """Gen un nombre aléatoire de poissons à partir des modèles 3d dans assets"""
+        """Genere un banc de poissons aleatoires a partir des modeles 3D dans assets."""
         self.rng = np.random.default_rng()
         self.poissons = []
 
@@ -205,7 +203,6 @@ class SceneSousMarine3D(ShowBase):
             racine = self.render.attachNewNode(f"Poisson_{idx}")
 
             if fichiers_glb:
-                # Garantit que chaque modele .glb de assets est utilisé au moins une fois
                 fichier = fichiers_glb[idx] if idx < len(fichiers_glb) else self.rng.choice(fichiers_glb)
                 modele = self.loader.loadModel(Filename.fromOsSpecific(str(fichier)))
                 modele.reparentTo(racine)
@@ -247,13 +244,11 @@ class SceneSousMarine3D(ShowBase):
             })
 
         print(f"[3D] {len(self.poissons)} poissons charges depuis {len(fichiers_glb)} fichiers .glb")
-        for i, p in enumerate(self.poissons):
-            print(f"  - Poisson {i} en pos={np.round(p['pos'], 2)}")
         if self.poissons:
             self.cible_np = self.poissons[0]["np"]
 
     def _configurer_camera_embarquee(self):
-        """Crée une camera virtuelle hors-ecran fixee sur le nez de la raie (+Y)."""
+        """Cree une camera virtuelle hors-ecran fixee sur le nez de la raie (+Y)."""
         self.cam_w = P.CAM_LARGEUR
         self.cam_h = P.CAM_HAUTEUR
         self.tex_embarquee = Texture()
@@ -269,20 +264,20 @@ class SceneSousMarine3D(ShowBase):
         lens.setNearFar(0.08, 40.0)
         self.cam_robot.node().setLens(lens)
 
-        # Nez de la raie est sur +Y 
+        # Nez de la raie sur +Y, inclinee de 18 deg vers le fond marin
         self.cam_robot.reparentTo(self.robot_np)
         self.cam_robot.setPos(0.0, 0.36, 0.0)
-        self.cam_robot.setHpr(0, 0, 0)
+        self.cam_robot.setHpr(0, -18.0, 0)
 
     def capturer_frame_bgr(self):
         """Extrait l'image de la camera virtuelle au format OpenCV (H, W, 3) BGR."""
         if not self.tex_embarquee.hasRamImage():
-            return np.zeros((self.cam_h, self.cam_w, 3), dtype=np.uint8)
+            return None
 
         data = self.tex_embarquee.getRamImage()
         arr = np.frombuffer(data, dtype=np.uint8)
         if arr.size != self.cam_w * self.cam_h * 4:
-            return np.zeros((self.cam_h, self.cam_w, 3), dtype=np.uint8)
+            return None
 
         img = arr.reshape((self.cam_h, self.cam_w, 4))
         frame = np.flipud(img[:, :, :3]).copy()
@@ -299,18 +294,19 @@ class SceneSousMarine3D(ShowBase):
     def maj(self, sim, dt):
         self.t_scene += dt
 
-        # Position et orientation de la raie
+        # Position et orientation de la raie (pitch > 0 = nez vers le haut)
         self.robot_np.setPos(*sim.pos)
         roll_deg, pitch_deg, yaw_deg = np.degrees(sim.att)
-        self.robot_np.setHpr(yaw_deg - 90.0, -pitch_deg, roll_deg)
+        self.robot_np.setHpr(yaw_deg - 90.0, pitch_deg, roll_deg)
 
-        # Orientation visuel des élevons
+        # Orientation visuelle des elevons
         self.elevon_g_np.setP(-np.degrees(sim.elevon_g))
         self.elevon_d_np.setP(-np.degrees(sim.elevon_d))
 
-        # Déplacement aléatoire des poissons dans le bassin
+        # Deplacement aleatoire des poissons dans le bassin
         z_min = -P.PROFONDEUR_BASSIN_M + 0.5
         z_max = -0.5
+        two_pi = 2.0 * math.pi
         for p in self.poissons:
             p["timer_virage"] -= dt
             if p["timer_virage"] <= 0.0:
@@ -319,22 +315,21 @@ class SceneSousMarine3D(ShowBase):
                 p["vz"] = float(self.rng.uniform(-0.18, 0.18))
                 p["timer_virage"] = float(self.rng.uniform(1.5, 4.5))
 
-            # Demi-tour à l'approche des parois du bassin
             if abs(p["pos"][0]) > 15.0 or abs(p["pos"][1]) > 15.0:
-                cap_centre = np.arctan2(-p["pos"][1], -p["pos"][0])
-                err = (cap_centre - p["cap"] + np.pi) % (2.0 * np.pi) - np.pi
+                cap_centre = math.atan2(-p["pos"][1], -p["pos"][0])
+                err = (cap_centre - p["cap"] + math.pi) % two_pi - math.pi
                 p["vitesse_cap"] = float(np.clip(1.2 * err, -1.2, 1.2))
 
-            p["cap"] = (p["cap"] + p["vitesse_cap"] * dt + np.pi) % (2.0 * np.pi) - np.pi
-            p["pos"][0] += p["vitesse"] * np.cos(p["cap"]) * dt
-            p["pos"][1] += p["vitesse"] * np.sin(p["cap"]) * dt
+            p["cap"] = (p["cap"] + p["vitesse_cap"] * dt + math.pi) % two_pi - math.pi
+            p["pos"][0] += p["vitesse"] * math.cos(p["cap"]) * dt
+            p["pos"][1] += p["vitesse"] * math.sin(p["cap"]) * dt
             p["pos"][2] = float(np.clip(p["pos"][2] + p["vz"] * dt, z_min, z_max))
 
-            pitch_p = np.degrees(np.arctan2(p["vz"], max(p["vitesse"], 0.1)))
+            pitch_p = math.degrees(math.atan2(p["vz"], max(p["vitesse"], 0.1)))
             p["np"].setPos(*p["pos"])
-            p["np"].setHpr(np.degrees(p["cap"]) - 90.0, -pitch_p, 0.0)
+            p["np"].setHpr(math.degrees(p["cap"]) - 90.0, pitch_p, 0.0)
 
-        # Camera TPS (commandée à la souris qui suit la raie
+        # Camera TPS
         if self.vue_embarquee:
             self.camera.reparentTo(self.robot_np)
             self.camera.setPos(0.0, 0.36, 0.04)
@@ -350,12 +345,12 @@ class SceneSousMarine3D(ShowBase):
                 self.cam_elevation = float(np.clip(self.cam_elevation - dy * 90.0, -40.0, 85.0))
                 self.derniere_souris = (mx, my)
 
-            az = np.radians(self.cam_azimut)
-            el = np.radians(self.cam_elevation)
+            az = math.radians(self.cam_azimut)
+            el = math.radians(self.cam_elevation)
             offset = Vec3(
-                self.cam_dist * np.cos(el) * np.cos(az),
-                self.cam_dist * np.cos(el) * np.sin(az),
-                self.cam_dist * np.sin(el)
+                self.cam_dist * math.cos(el) * math.cos(az),
+                self.cam_dist * math.cos(el) * math.sin(az),
+                self.cam_dist * math.sin(el)
             )
             cible_cam = Vec3(*sim.pos)
             self.camera.setPos(cible_cam + offset)

@@ -20,9 +20,9 @@ class Simulation:
         self.slam = SlamVisuelInertiel(taille_carte_px=450, emprise_carte_m=60.0)
 
         # Cadences
-        self.dt_phys = P.DT_PHYSIQUE_S              #(200 Hz)
-        self.dt_ctrl = 0.01    #(100 Hz)
-        self.dt_vision = 0.04    # (25 Hz)
+        self.dt_phys = P.DT_PHYSIQUE_S  # 200 Hz
+        self.dt_ctrl = 0.01             # 100 Hz
+        self.dt_vision = 0.04           # 25 Hz
         self.pas_par_ctrl = max(1, round(self.dt_ctrl / self.dt_phys))
 
         # Etat interne de la boucle
@@ -30,6 +30,10 @@ class Simulation:
         self.accum_vision = 0.0
         self.n_pas = 0
         self.humidite_sim = 45.0
+        self.capteurs_bruites = bool(getattr(P, "CAPTEURS_BRUITES", False))
+
+        self.capteurs_prec = self.lire_capteurs()
+        self.pos_prec = self.sim.pos.copy()
 
         self._init_commandes()
         self._configurer_raccourcis()
@@ -57,17 +61,23 @@ class Simulation:
         print(f"[SIMU] Humidite interne simulee : {self.humidite_sim:.0f} %HR")
 
     def reinitialiser(self):
-        self.sim = Modele6DDL()
-        self.ctrl = ControleurRaie()
+        self.sim.reset()
+        self.ctrl.reset()
         self.slam.reset(self.sim.pos)
         self.accum_phys = 0.0
         self.accum_vision = 0.0
         self.n_pas = 0
         self.humidite_sim = 45.0
+        self.capteurs_prec = self.lire_capteurs()
+        self.pos_prec = self.sim.pos.copy()
         self._init_commandes()
         print("[SIMU] Simulation, consignes et actionneurs reinitialises.")
 
     def lire_capteurs(self):
+        if self.capteurs_bruites:
+            cap = self.sim.lire_capteurs_bruites()
+            cap["humidite"] = self.humidite_sim
+            return cap
         return {
             "vx": self.sim.vel_body[0],
             "roll": self.sim.att[0],
@@ -119,17 +129,16 @@ class Simulation:
             self.accum_phys -= self.dt_phys
             self.n_pas += 1
 
-        # 2. Rendu 3D Panda3D
-        self.scene.maj(self.sim, dt)
-
-        # 3. Boucle vision OpenCV (25Hz) + SLAM
+        # 2. Boucle vision OpenCV (25 Hz) + SLAM synchronises sur l'image rendue au tour t-1
         self.accum_vision += dt
         if self.accum_vision >= self.dt_vision:
+            dt_vis = self.accum_vision
+            self.accum_vision = 0.0
+
             frame_bgr = self.scene.capturer_frame_bgr()
-            capteurs = self.lire_capteurs()
             if frame_bgr is not None:
                 self.frame_annotee = self.ctrl.maj_consignes_vision(
-                    frame_bgr, capteurs, self.dt_vision
+                    frame_bgr, self.capteurs_prec, dt_vis
                 )
                 boites_poissons = list(getattr(self.ctrl.vision, "toutes_boites", []))
                 if self.ctrl.vision.derniere_boite is not None:
@@ -137,8 +146,8 @@ class Simulation:
 
                 _, carte_reelle, carte_slam, self.frame_annotee = self.slam.maj(
                     frame_bgr,
-                    capteurs,
-                    self.sim.pos,
+                    self.capteurs_prec,
+                    self.pos_prec,
                     frame_visu=self.frame_annotee,
                     boites_exclues=boites_poissons,
                 )
@@ -147,9 +156,12 @@ class Simulation:
                 cv2.imshow("Position Reelle - Le Petit Prince", carte_reelle)
                 cv2.imshow("Position SLAM - Le Petit Prince", carte_slam)
 
-            self.accum_vision -= self.dt_vision
-            
-        # 4. Gestion shortcut fenètre OpenCV
+        # 3. Snapshot de l'etat courant et rendu 3D Panda3D pour le prochain tour
+        self.capteurs_prec = self.lire_capteurs()
+        self.pos_prec = self.sim.pos.copy()
+        self.scene.maj(self.sim, dt)
+
+        # 4. Gestion raccourci fenetre OpenCV
         if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
             cv2.destroyAllWindows()
             self.scene.userExit()
