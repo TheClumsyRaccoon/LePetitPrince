@@ -3,6 +3,11 @@ import config as P
 
 
 class Modele6DDL:
+    """Dynamique 6-DDL du robot : propulseurs, elevons, ballast, trainee quadratique, masse ajoutee.
+
+    Integration d'Euler explicite (200 Hz). C'est la verite terrain du simulateur : le robot n'y accede que via Capteurs.
+    """
+
     def __init__(self):
         self.masse = P.MASSE_KG
         self.masse_ajoutee = np.array(P.MASSE_AJOUTEE_KG, dtype=float)
@@ -24,9 +29,9 @@ class Modele6DDL:
         self.reset()
 
     def reset(self):
-        # Convention repère monde : Z = 0 en surface, Z < 0 sous l'eau
-        self.pos = np.array([0.0, 0.0, -1.5], dtype=float)
-        # Convention repère robot : X avant, Y droite, Z haut
+        # Repere monde : Z = 0 en surface, Z < 0 sous l'eau
+        self.pos = np.array(P.POSITION_DEPART_M, dtype=float)
+        # Repere robot : X avant, Y droite, Z haut
         self.vel_body = np.zeros(3, dtype=float)
         self.att = np.zeros(3, dtype=float)
         self.omega = np.zeros(3, dtype=float)
@@ -37,10 +42,6 @@ class Modele6DDL:
         self.elevon_d = 0.0
         self.ballast_ml = P.BALLAST_NEUTRE_ML
         self.courant_marin = np.zeros(3, dtype=float)
-
-        # Biais lent (marche aleatoire) de l'IMU et du magnetometre
-        self.biais_yaw = 0.0
-        self.biais_vx = 0.0
 
     def _matrice_rotation(self):
         roll, pitch, yaw = self.att
@@ -62,7 +63,7 @@ class Modele6DDL:
         return self._matrice_rotation().T @ vec
 
     def step(self, cmd_g, cmd_d, cmd_elev_g, cmd_elev_d, cible_ballast_ml, dt):
-        # Inertie du 1er ordre des propulseurs et asymetrie marche arriere
+        # Les propulseurs repondent avec un retard (1er ordre) et poussent moins fort en marche arriere
         cmd_g = float(np.clip(cmd_g, -1.0, 1.0))
         cmd_d = float(np.clip(cmd_d, -1.0, 1.0))
         alpha = dt / (self.tau_moteur + dt)
@@ -88,6 +89,7 @@ class Modele6DDL:
         f_prop = np.array([fg + fd, 0.0, 0.0])
         f_drag = -self.drag_lin * self.vel_body * np.abs(self.vel_body)
 
+        # Portance des ailes : depend de l'incidence de l'ecoulement (nulle quand on avance quasi pas)
         alpha_inc = np.arctan2(-w, max(abs(u), 0.1)) if abs(u) > 0.05 else 0.0
         f_lift = np.array([0.0, 0.0, self.coef_portance * (u ** 2) * np.sin(2 * alpha_inc)])
 
@@ -95,6 +97,7 @@ class Modele6DDL:
         f_buoy_world = np.array([0.0, 0.0, -ecart_kg * 9.81])
         f_buoy_body = self._monde_vers_local(f_buoy_world)
 
+        # Couplages gyroscopiques, avec la masse ajoutee par l'eau
         m_tot = self.masse + self.masse_ajoutee
         f_coriolis = np.array([
             m_tot[1] * v * r - m_tot[2] * w * q,
@@ -114,13 +117,14 @@ class Modele6DDL:
         tau_pitch = self.efficacite_elevon * v2 * elev_sym - self.couple_rappel_xy * np.sin(self.att[1])
         tau_yaw = (fg - fd) * self.bras_levier_moteur
 
+        # Frottement de rotation : quadratique + un peu de lineaire pour amortir les petits mouvements
         tau_drag = -self.drag_rot * self.omega * np.abs(self.omega) - 0.35 * self.omega
         tau_tot = np.array([tau_roll, tau_pitch, tau_yaw]) + tau_drag
 
         self.omega += (tau_tot / self.inertie) * dt
 
-        # Integration cinematique et limites verticales du bassin
         self.att += self.omega * dt
+        # Roulis et tangage limites a 60 deg ; le cap reste dans [-pi, pi[
         self.att[0] = np.clip(self.att[0], -np.pi / 3, np.pi / 3)
         self.att[1] = np.clip(self.att[1], -np.pi / 3, np.pi / 3)
         self.att[2] = (self.att[2] + np.pi) % (2 * np.pi) - np.pi
@@ -128,6 +132,7 @@ class Modele6DDL:
         vel_world = self._local_vers_monde(self.vel_body) + self.courant_marin
         self.pos += vel_world * dt
 
+        # Le robot ne traverse ni la surface ni le fond du bassin (le relief 3D n'est pas encore une collision)
         fond_z = -(P.PROFONDEUR_BASSIN_M - 0.2)
         if self.pos[2] > -0.15:
             self.pos[2] = -0.15
@@ -139,26 +144,3 @@ class Modele6DDL:
     @property
     def profondeur(self):
         return -self.pos[2]
-
-    def lire_capteurs_bruites(self, dt=0.01):
-        """Simule les mesures IMU et profondimetre (bruit blanc + biais progressif)."""
-        racine_dt = np.sqrt(max(1e-4, float(dt)))
-        self.biais_yaw = float(np.clip(
-            self.biais_yaw + np.random.normal(0.0, 0.15 * P.BRUIT_YAW_RAD * racine_dt),
-            -np.radians(4.0), np.radians(4.0)
-        ))
-        self.biais_vx = float(np.clip(
-            self.biais_vx + np.random.normal(0.0, 0.25 * P.BRUIT_VITESSE_MS * racine_dt),
-            -0.06, 0.06
-        ))
-
-        roll, pitch, yaw = self.att
-        yaw_bruite = (yaw + self.biais_yaw + np.random.normal(0.0, P.BRUIT_YAW_RAD) + np.pi) % (2.0 * np.pi) - np.pi
-        return {
-            "roll": float(roll + np.random.normal(0.0, P.BRUIT_ROLL_PITCH_RAD)),
-            "pitch": float(pitch + np.random.normal(0.0, P.BRUIT_ROLL_PITCH_RAD)),
-            "yaw": float(yaw_bruite),
-            "profondeur": float(max(0.0, self.profondeur + np.random.normal(0.0, P.BRUIT_PROFONDEUR_M))),
-            "vx": float(self.vel_body[0] + self.biais_vx + np.random.normal(0.0, P.BRUIT_VITESSE_MS)),
-            "omega": self.omega + np.random.normal(0.0, P.BRUIT_GYRO_RADS, size=3),
-        }

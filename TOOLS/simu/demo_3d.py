@@ -2,17 +2,17 @@ import cv2
 import numpy as np
 from direct.task import Task
 import config as P
-from physique import Modele6DDL
-from monde_3d import SceneSousMarine3D
+from sim.physique import Modele6DDL
+from sim.monde_3d import SceneSousMarine3D
 
 
-def lancer_test_3d():
+def lancer_demo_3d():
     sim = Modele6DDL()
     scene = SceneSousMarine3D()
 
     print("Souris : orbite / zoom | Touche 'V' : vue embarquée | 'Q' : quitter")
 
-    def boucle_test(task):
+    def boucle_demo(task):
         dt = min(globalClock.getDt(), 0.05)
 
         nb_pas = max(1, int(round(dt / P.DT_PHYSIQUE_S)))
@@ -22,7 +22,7 @@ def lancer_test_3d():
 
         scene.maj(sim, dt)
 
-        # Verifictaion du flux video embarque vers OpenCV
+        # Verification du flux video embarque vers OpenCV
         frame_bgr = scene.capturer_frame_bgr()
         cv2.putText(
             frame_bgr,
@@ -42,9 +42,9 @@ def lancer_test_3d():
 
         return Task.cont
 
-    scene.taskMgr.add(boucle_test, "boucle_test_3d")
+    scene.taskMgr.add(boucle_demo, "boucle_demo_3d")
     scene.run()
 
 
 if __name__ == "__main__":
-    lancer_test_3d()
+    lancer_demo_3d()

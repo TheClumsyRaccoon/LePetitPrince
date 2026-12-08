@@ -1,8 +1,10 @@
+"""Bilan et courbes de la regulation en boucle fermee (visuel). Verifications automatiques : tests/."""
 import numpy as np
 import matplotlib.pyplot as plt
-import config as P
-from physique import Modele6DDL
-from controleur import ControleurRaie
+from sim.physique import Modele6DDL
+from esp32.regulation import (
+    Regulation, Consignes, Commandes, regulation_init, regulation_calculer
+)
 
 
 def executer_bilan_pid(temps, hist_cap, hist_prof, hist_vx, hist_cg, hist_cd,
@@ -29,7 +31,7 @@ def executer_bilan_pid(temps, hist_cap, hist_prof, hist_vx, hist_cg, hist_cd,
         ("Securite Fuite (>70% HR)", "Propulseurs coupes a 0" if moteurs_coupes else "Propulseurs actifs !", moteurs_coupes),
     ]
 
-    print("=== Bilan des regulateurs PID (ControleurRaie) ===")
+    print("=== Bilan des regulateurs PID (esp32/regulation.py) ===")
     reussis = 0
     for nom, detail, ok in criteres:
         statut = "[OK]   " if ok else "[ECHEC]"
@@ -41,13 +43,15 @@ def executer_bilan_pid(temps, hist_cap, hist_prof, hist_vx, hist_cg, hist_cd,
 
 def tester_et_tracer_controleur():
     sim = Modele6DDL()
-    ctrl = ControleurRaie()
-    ctrl.mode_vision = False
+    reg = Regulation()
+    regulation_init(reg)
+    consignes = Consignes()
+    cmd = Commandes()
 
     cap_cible_deg = 60.0
-    ctrl.cap_cible = np.radians(cap_cible_deg)
-    ctrl.profondeur_cible = 2.5
-    ctrl.vitesse_cible = 0.6
+    consignes.cap = np.radians(cap_cible_deg)
+    consignes.profondeur = 2.5
+    consignes.vitesse = 0.6
 
     dt_ctrl = 0.01  # 100 Hz controle
     t_fuite = 11.0  # Simulation d'une voie d'eau a t = 11 s
@@ -62,14 +66,16 @@ def tester_et_tracer_controleur():
 
         etat = {
             "vx": sim.vel_body[0],
+            "roll": sim.att[0],
             "yaw": sim.att[2],
             "profondeur": sim.profondeur,
             "humidite": humidite,
         }
-        cg, cd, eg, ed, bal_cible = ctrl.calculer_commandes(etat, dt_ctrl)
+        regulation_calculer(reg, consignes, etat, dt_ctrl, cmd)
+        cg, cd, eg, ed = cmd.moteur_g, cmd.moteur_d, cmd.elevon_g, cmd.elevon_d
 
         for _ in range(2):  # 200 Hz physique
-            sim.step(cg, cd, eg, ed, bal_cible, 0.005)
+            sim.step(cg, cd, eg, ed, cmd.ballast_ml, 0.005)
 
         temps.append(t)
         hist_cap.append(np.degrees(sim.att[2]))
@@ -82,7 +88,7 @@ def tester_et_tracer_controleur():
 
     executer_bilan_pid(
         temps, hist_cap, hist_prof, hist_vx, hist_cg, hist_cd,
-        cap_cible_deg, ctrl.profondeur_cible, ctrl.vitesse_cible, t_fuite
+        cap_cible_deg, consignes.profondeur, consignes.vitesse, t_fuite
     )
 
     fig, axs = plt.subplots(4, 1, figsize=(10, 9), sharex=True)
@@ -92,13 +98,13 @@ def tester_et_tracer_controleur():
     axs[0].axhline(cap_cible_deg, color="k", ls="--", label="Consigne (60 deg)")
     axs[0].axvline(t_fuite, color="r", ls=":", label="Alerte fuite (t=11s)")
     axs[0].set_ylabel("Cap (deg)")
-    axs[0].set_title("Validation en boucle fermee - ControleurRaie (PID)")
+    axs[0].set_title("Validation en boucle fermee - regulation ESP32 (PID)")
     axs[0].grid(True)
     axs[0].legend(loc="lower right", fontsize=8)
 
     # 2. Profondeur
     axs[1].plot(temps, hist_prof, "c-", lw=2, label="Profondeur mesuree (m)")
-    axs[1].axhline(ctrl.profondeur_cible, color="k", ls="--", label="Consigne (2.5 m)")
+    axs[1].axhline(consignes.profondeur, color="k", ls="--", label="Consigne (2.5 m)")
     axs[1].axvline(t_fuite, color="r", ls=":")
     axs[1].invert_yaxis()
     axs[1].set_ylabel("Profondeur (m)")
